@@ -34,15 +34,18 @@ defmodule Sagents.Supervisor do
 
   ## What it starts
 
-  - `Sagents.ProcessRegistry` — Process registry (local `Registry` or
-    `Horde.Registry`)
+  - `Sagents.ProcessRegistry` — Process registry (local `Registry`, `Horde.Registry`,
+    or Erlang `:global` per config)
   - Agents dynamic supervisor — For managing `AgentSupervisor` instances
   - Filesystem dynamic supervisor — For managing `FileSystemServer` instances
 
-  The backend (local vs Horde) is determined by application config:
+  The backend is determined by application config:
 
       # Single-node (default — no config needed)
       config :sagents, :distribution, :local
+
+      # Cluster-wide names via :global (no Horde)
+      config :sagents, :distribution, :global
 
       # Distributed cluster
       config :sagents, :distribution, :horde
@@ -60,11 +63,13 @@ defmodule Sagents.Supervisor do
     # Validate Horde configuration early (raises on invalid config)
     Sagents.Horde.ClusterConfig.validate!()
 
-    children = [
-      Sagents.ProcessRegistry.child_spec([]),
-      Sagents.ProcessSupervisor.agents_supervisor_child_spec([]),
-      Sagents.ProcessSupervisor.filesystem_supervisor_child_spec([])
-    ]
+    children =
+      [
+        Sagents.ProcessRegistry.child_spec([]),
+        Sagents.ProcessSupervisor.agents_supervisor_child_spec([]),
+        Sagents.ProcessSupervisor.filesystem_supervisor_child_spec([])
+      ]
+      |> Enum.reject(&is_nil/1)
 
     Supervisor.init(children, strategy: :one_for_one)
   end
