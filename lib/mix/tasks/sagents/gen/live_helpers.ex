@@ -31,9 +31,16 @@ defmodule Mix.Tasks.Sagents.Gen.LiveHelpers do
         {:ok, socket |> AgentLiveHelpers.init_agent_state() |> assign(...)}
       end
 
-      # In handle_params/3
+      # In handle_params/3 -- pass scope (required) and user_id (for presence)
       def handle_params(%{"conversation_id" => id}, _uri, socket) do
-        case AgentLiveHelpers.load_conversation(socket, id, scope: ...) do
+        current_scope = socket.assigns.current_scope
+
+        case AgentLiveHelpers.load_conversation(
+               socket,
+               id,
+               scope: current_scope,
+               user_id: current_scope.user.id
+             ) do
           {:ok, socket} -> {:noreply, socket}
           {:error, socket} -> {:noreply, push_navigate(socket, to: ~p"/chat")}
         end
@@ -205,6 +212,14 @@ defmodule Mix.Tasks.Sagents.Gen.LiveHelpers do
       |> String.split(".")
       |> List.last()
 
+    # Infer the host-agnostic subscriber-session module (sibling of Coordinator).
+    subscriber_session_module = infer_subscriber_session_module(config.context_module)
+
+    subscriber_session_alias =
+      subscriber_session_module
+      |> String.split(".")
+      |> List.last()
+
     # Prepare bindings for helper template
     binding = [
       module: config.helper_module,
@@ -212,7 +227,10 @@ defmodule Mix.Tasks.Sagents.Gen.LiveHelpers do
       conversations_alias: conversations_alias,
       coordinator_module: coordinator_module,
       coordinator_alias: coordinator_alias,
-      app: config.app
+      subscriber_session_module: subscriber_session_module,
+      subscriber_session_alias: subscriber_session_alias,
+      app: config.app,
+      app_module: config.app_module
     ]
 
     # Load and evaluate template
@@ -252,7 +270,9 @@ defmodule Mix.Tasks.Sagents.Gen.LiveHelpers do
            * Customize message formatting or error handling as needed
            * The module is hardcoded with your context (#{config.context_module})
 
-        2. Integrate state management helpers:
+        2. Integrate state management helpers. `load_conversation/3` requires
+           a `:scope` — pass the Phoenix scope from the socket so that
+           every DB query and persistence callback is tenant-filtered.
 
            defmodule MyAppWeb.ChatLive do
              alias #{config.helper_module}
@@ -267,7 +287,14 @@ defmodule Mix.Tasks.Sagents.Gen.LiveHelpers do
              end
 
              def handle_params(%{"conversation_id" => id}, _uri, socket) do
-               case AgentLiveHelpers.load_conversation(socket, id, scope: ...) do
+               current_scope = socket.assigns.current_scope
+
+               case AgentLiveHelpers.load_conversation(
+                      socket,
+                      id,
+                      scope: current_scope,
+                      user_id: current_scope.user.id
+                    ) do
                  {:ok, socket} -> {:noreply, socket}
                  {:error, socket} -> {:noreply, push_navigate(socket, to: ~p"/chat")}
                end
@@ -283,6 +310,26 @@ defmodule Mix.Tasks.Sagents.Gen.LiveHelpers do
            def handle_info({:agent, {:llm_deltas, deltas}}, socket) do
              {:noreply, AgentLiveHelpers.handle_llm_deltas(socket, deltas)}
            end
+
+           # Subscription recovery — required for crash and Horde-migration handling.
+           def handle_info({:DOWN, ref, :process, _pid, reason}, socket) do
+             {:noreply, AgentLiveHelpers.handle_publisher_down(socket, ref, reason)}
+           end
+
+           def handle_info(
+                 %Phoenix.Socket.Broadcast{event: "presence_diff", payload: payload},
+                 socket
+               ) do
+             {:noreply, AgentLiveHelpers.handle_presence_diff(socket, payload)}
+           end
+
+           # In mount/3, subscribe to the agent presence topic so presence_diff
+           # broadcasts can fulfill any pending subscription:
+           #
+           #   if connected?(socket) do
+           #     Phoenix.PubSub.subscribe(#{config.app_module}.PubSub,
+           #       Sagents.Subscriber.presence_topic())
+           #   end
 
            # ... see generated file for all available handlers
 
@@ -340,5 +387,13 @@ defmodule Mix.Tasks.Sagents.Gen.LiveHelpers do
     base_module = hd(parts)
 
     "#{base_module}.Agents.Coordinator"
+  end
+
+  defp infer_subscriber_session_module(context_module) do
+    # Convert MyApp.Conversations -> MyApp.Agents.AgentSubscriberSession
+    parts = String.split(context_module, ".")
+    base_module = hd(parts)
+
+    "#{base_module}.Agents.AgentSubscriberSession"
   end
 end

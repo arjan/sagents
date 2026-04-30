@@ -2,7 +2,7 @@ defmodule Sagents.MixProject do
   use Mix.Project
 
   @source_url "https://github.com/sagents-ai/sagents"
-  @version "0.6.0"
+  @version "0.8.0-rc.1"
 
   def project do
     [
@@ -155,7 +155,7 @@ defmodule Sagents.MixProject do
       "docs/architecture.md",
       "docs/conversations_architecture.md",
       "docs/lifecycle.md",
-      "docs/pubsub_presence.md",
+      "docs/subscriptions_and_presence.md",
       "docs/middleware.md",
       "docs/middleware_messaging.md",
       "docs/observability.md",
