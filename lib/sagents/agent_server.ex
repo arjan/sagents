@@ -259,6 +259,9 @@ defmodule Sagents.AgentServer do
       # Monotonic counter bumped on each execute/resume. Turn casts carry their seq
       # so late messages from a cancelled or superseded run are rejected.
       execution_seq: 0,
+      # Number of messages in State at the start of the current execution turn.
+      # Used to identify new messages to persist after Agent.execute returns.
+      pre_execution_msg_count: 0,
       # Whether this server was restored from persisted state (vs fresh start)
       # Used to broadcast :node_transferred event on startup after Horde migration
       restored: false
@@ -1475,7 +1478,8 @@ defmodule Sagents.AgentServer do
     new_state = %{
       server_state
       | execution_seq: server_state.execution_seq + 1,
-        status: :running
+        status: :running,
+        pre_execution_msg_count: length(server_state.state.messages)
     }
 
     pubsub_callbacks = build_pubsub_callbacks(new_state)
@@ -1530,6 +1534,12 @@ defmodule Sagents.AgentServer do
     # up to the cancel point, so page reload recovers them.
     maybe_persist_state(new_state, :on_cancel)
 
+    # Save any messages produced during this execution turn before the cancel
+    # notice. Because persistence is deferred until after Agent.execute returns,
+    # a killed task never reaches save_new_display_messages/2. We recover what
+    # we can from the drained rolling state using the pre-execution count.
+    save_new_display_messages(server_state, new_state.state)
+
     # Persist an assistant display message for the cancellation so it survives
     # page reload. Persisting here (not in the LiveView) avoids duplicate rows
     # when multiple LiveViews are subscribed to the same agent. Mirrors the
@@ -1569,7 +1579,8 @@ defmodule Sagents.AgentServer do
       server_state
       | status: :running,
         interrupt_data: nil,
-        execution_seq: server_state.execution_seq + 1
+        execution_seq: server_state.execution_seq + 1,
+        pre_execution_msg_count: length(server_state.state.messages)
     }
 
     broadcast_event(new_state, {:status_changed, :running, nil})
@@ -2126,10 +2137,13 @@ defmodule Sagents.AgentServer do
         broadcast_event(server_state, {:llm_deltas, deltas})
       end,
 
-      # Callback for complete message (either through delta or non-streamed messages)
+      # Callback for complete message (either through delta or non-streamed messages).
+      # We broadcast immediately for streaming UX, but do NOT persist here.
+      # Persistence is deferred to after Agent.execute/3 returns so that after_model
+      # middleware hooks can transform messages before they are saved.
+      # See save_new_display_messages/2 called in execute_agent/2 and resume_agent/2.
       on_message_processed: fn _chain, message ->
-        # Save and broadcast message (if callback configured)
-        maybe_save_and_broadcast_message(server_state, message)
+        broadcast_event(server_state, {:llm_message, message})
         # Append to the rolling state so every observer (debugger, persistence,
         # get_state) sees turn-level progress before Agent.execute/3 returns.
         safe_cast(server_name, {:turn_state_update, exec_seq, message})
@@ -2228,25 +2242,30 @@ defmodule Sagents.AgentServer do
     middleware_callbacks = Middleware.collect_callbacks(server_state.agent.middleware)
     callbacks = [pubsub_callbacks | middleware_callbacks]
 
-    # Execute agent with callbacks
+    # Execute agent with callbacks. on_message_processed broadcasts messages in
+    # real-time but skips persistence; we persist after Agent.execute returns so
+    # that after_model transformations are captured in the saved transcript.
     case Agent.execute(server_state.agent, server_state.state, callbacks: callbacks) do
       {:ok, new_state} ->
-        # Broadcast state changes
+        save_new_display_messages(server_state, new_state)
         broadcast_state_changes(server_state, new_state)
         {:ok, new_state}
 
       {:ok, new_state, extra} ->
-        # until_tool structured completion - broadcast state changes and pass through extra
+        # until_tool structured completion - save, broadcast, pass through extra
+        save_new_display_messages(server_state, new_state)
         broadcast_state_changes(server_state, new_state)
         {:ok, new_state, extra}
 
       {:interrupt, %State{} = interrupted_state, interrupt_data} ->
-        # Broadcast state changes up to interrupt point
+        # after_model does not run on interrupt; save what was produced up to this point
+        save_new_display_messages(server_state, interrupted_state)
         broadcast_state_changes(server_state, interrupted_state)
         {:interrupt, interrupted_state, interrupt_data}
 
       {:pause, %State{} = paused_state} ->
-        # Infrastructure pause (e.g., node draining) - broadcast state and propagate
+        # Infrastructure pause - save and propagate
+        save_new_display_messages(server_state, paused_state)
         broadcast_state_changes(server_state, paused_state)
         {:pause, paused_state}
 
@@ -2269,15 +2288,19 @@ defmodule Sagents.AgentServer do
 
     case Agent.resume(server_state.agent, server_state.state, resume_data, callbacks: callbacks) do
       {:ok, new_state} ->
+        save_new_display_messages(server_state, new_state)
         broadcast_state_changes(server_state, new_state)
         {:ok, new_state}
 
       {:ok, new_state, extra} ->
-        # until_tool structured completion after resume - broadcast and pass through extra
+        # until_tool structured completion after resume - save, broadcast, pass through extra
+        save_new_display_messages(server_state, new_state)
         broadcast_state_changes(server_state, new_state)
         {:ok, new_state, extra}
 
       {:interrupt, interrupted_state, interrupt_data} ->
+        # after_model does not run on interrupt; save what was produced up to this point
+        save_new_display_messages(server_state, interrupted_state)
         broadcast_state_changes(server_state, interrupted_state)
         {:interrupt, interrupted_state, interrupt_data}
 
@@ -2771,6 +2794,17 @@ defmodule Sagents.AgentServer do
 
         {:error, {:preprocessor_error, exception}}
     end
+  end
+
+  # Saves display messages for all messages added during the current execution turn.
+  # Called after Agent.execute/3 returns (and after_model hooks have run) so that
+  # any message transformations performed in after_model are reflected in the
+  # persisted transcript and in the {:display_message_saved, ...} broadcasts.
+  # For cancel, the caller passes the drained rolling state.
+  defp save_new_display_messages(%ServerState{} = server_state, %State{} = result_state) do
+    result_state.messages
+    |> Enum.drop(server_state.pre_execution_msg_count)
+    |> Enum.each(&maybe_save_and_broadcast_message(server_state, &1))
   end
 
   # Save message via DisplayMessagePersistence behaviour and broadcast display messages

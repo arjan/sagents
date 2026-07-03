@@ -62,8 +62,6 @@ defmodule Sagents.AgentServerAfterModelPersistenceTest do
         display_message_persistence: Sagents.TestDisplayMessagePersistenceForwarding
       )
 
-    {:ok, _server, _ref} = AgentServer.subscribe(agent_id)
-
     {:ok, agent_id: agent_id}
   end
 
@@ -75,37 +73,17 @@ defmodule Sagents.AgentServerAfterModelPersistenceTest do
 
       :ok = AgentServer.add_message(agent_id, Message.new_user!("Hello"))
 
-      assert_receive {:agent, {:status_changed, :idle, _}}, 5_000
+      # User message is saved synchronously inside add_message
+      assert_receive {:saved_message, %Message{role: :user}, _}, 1_000
 
-      # Collect all saved messages (user message + assistant message)
-      saved = collect_saved_messages()
+      # Assistant message is saved after Agent.execute returns (post-after_model).
+      assert_receive {:saved_message, %Message{role: :assistant} = saved_msg, _}, 5_000
 
-      assistant_saved =
-        Enum.find(saved, fn {msg, _items} -> msg.role == :assistant end)
-
-      assert assistant_saved != nil,
-             "Expected an assistant message to be saved, got: #{inspect(saved)}"
-
-      {saved_msg, _display_items} = assistant_saved
       saved_content = ContentPart.parts_to_string(saved_msg.content)
 
       assert saved_content == "TRANSFORMED: Original response",
              "Expected persisted message to reflect after_model transformation, " <>
                "got: #{inspect(saved_content)}"
-    end
-  end
-
-  # Collects all {:saved_message, msg, items} currently in the mailbox.
-  defp collect_saved_messages do
-    collect_saved_messages([])
-  end
-
-  defp collect_saved_messages(acc) do
-    receive do
-      {:saved_message, msg, items} ->
-        collect_saved_messages([{msg, items} | acc])
-    after
-      0 -> Enum.reverse(acc)
     end
   end
 end

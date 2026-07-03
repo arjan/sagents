@@ -62,8 +62,8 @@ defmodule Sagents.AgentServerToolCallAugmentationTest do
           display_message_persistence: Sagents.TestDisplayMessagePersistenceForwarding
         )
 
-      # Mock the LLM to return an assistant message with a tool_call
-      # WITHOUT metadata (this is how real LLMs return tool_calls)
+      # First LLM call: assistant message with a tool_call WITHOUT display_text
+      # (this is how real LLMs return tool_calls — no metadata/display_text)
       expect(ChatAnthropic, :call, fn _model, _messages, _tools ->
         tool_call_without_metadata =
           ToolCall.new!(%{
@@ -82,15 +82,21 @@ defmodule Sagents.AgentServerToolCallAugmentationTest do
         {:ok, assistant_message}
       end)
 
+      # Second LLM call: text reply to terminate execution
+      expect(ChatAnthropic, :call, fn _model, _messages, _tools ->
+        {:ok, Message.new_assistant!("Search complete.")}
+      end)
+
       # Add a user message to trigger agent execution
       user_message = Message.new_user!("Search for something")
       :ok = AgentServer.add_message("augment-test", user_message)
 
       # Wait for user message to be saved
-      assert_receive {:saved_message, %Message{role: :user}, _}
+      assert_receive {:saved_message, %Message{role: :user}, _}, 1_000
 
-      # Wait for assistant message with tool_call to be saved
-      assert_receive {:saved_message, %Message{role: :assistant} = assistant_msg, display_items}
+      # Wait for assistant message with tool_call to be saved (after execution completes)
+      assert_receive {:saved_message, %Message{role: :assistant} = assistant_msg, display_items},
+                     5_000
 
       Logger.info("\n=== VERIFICATION ===")
 
@@ -148,7 +154,7 @@ defmodule Sagents.AgentServerToolCallAugmentationTest do
           display_message_persistence: Sagents.TestDisplayMessagePersistenceForwarding
         )
 
-      # Mock LLM to return tool_call without metadata
+      # First LLM call: tool_call without metadata
       expect(ChatAnthropic, :call, fn _model, _messages, _tools ->
         tool_call =
           ToolCall.new!(%{
@@ -161,10 +167,15 @@ defmodule Sagents.AgentServerToolCallAugmentationTest do
         {:ok, Message.new_assistant!(%{tool_calls: [tool_call]})}
       end)
 
+      # Second LLM call: text reply to terminate execution
+      expect(ChatAnthropic, :call, fn _model, _messages, _tools ->
+        {:ok, Message.new_assistant!("Done.")}
+      end)
+
       :ok = AgentServer.add_message("plain-test", Message.new_user!("Test"))
 
-      assert_receive {:saved_message, %Message{role: :user}, _}
-      assert_receive {:saved_message, %Message{role: :assistant} = msg, items}
+      assert_receive {:saved_message, %Message{role: :user}, _}, 1_000
+      assert_receive {:saved_message, %Message{role: :assistant} = msg, items}, 5_000
 
       # Tool should have a humanized fallback display_text
       [tool_call] = msg.tool_calls
