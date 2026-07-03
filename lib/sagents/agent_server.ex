@@ -2125,8 +2125,12 @@ defmodule Sagents.AgentServer do
     %{
       # Sagents-specific callback (NOT a LangChain key).
       # Fired by Agent.fire_callback/3 after before_model hooks, before LLM call.
-      # Broadcasts the prepared state (with middleware modifications) on the debug channel.
+      # We capture the message count HERE (post-middleware) rather than relying on
+      # the pre_execution_msg_count set before Agent.execute — before_model hooks like
+      # Summarization can shrink state.messages, which would make the pre-execution
+      # count stale and cause Enum.drop to return an empty list in save_new_display_messages.
       on_after_middleware: fn prepared_state ->
+        Process.put(:post_middleware_msg_count, length(prepared_state.messages))
         broadcast_debug_event(server_state, {:after_middleware_state, prepared_state})
       end,
 
@@ -2800,10 +2804,18 @@ defmodule Sagents.AgentServer do
   # Called after Agent.execute/3 returns (and after_model hooks have run) so that
   # any message transformations performed in after_model are reflected in the
   # persisted transcript and in the {:display_message_saved, ...} broadcasts.
-  # For cancel, the caller passes the drained rolling state.
+  #
+  # The drop index is taken from the process dictionary key :post_middleware_msg_count,
+  # which the on_after_middleware callback writes after before_model hooks complete.
+  # This is necessary because middlewares like Summarization can shrink state.messages
+  # during before_model, making the pre-execution count stale. Falls back to
+  # pre_execution_msg_count when the key is absent (e.g. the cancel path).
   defp save_new_display_messages(%ServerState{} = server_state, %State{} = result_state) do
+    drop_count =
+      Process.get(:post_middleware_msg_count, server_state.pre_execution_msg_count)
+
     result_state.messages
-    |> Enum.drop(server_state.pre_execution_msg_count)
+    |> Enum.drop(drop_count)
     |> Enum.each(&maybe_save_and_broadcast_message(server_state, &1))
   end
 
